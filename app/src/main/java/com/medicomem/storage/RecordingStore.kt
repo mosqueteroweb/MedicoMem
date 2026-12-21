@@ -3,7 +3,7 @@ package com.medicomem.storage
 import java.io.File
 import java.util.Properties
 
-/** Datos de una grabación ya cerrada (un archivo .m4a). */
+/** Datos de una grabación ya cerrada (un archivo de audio). */
 data class RecordingMeta(
     val id: String,
     val startedAt: Long,
@@ -30,8 +30,8 @@ class RecordingStore(baseDir: File) {
     val pendingDir = File(baseDir, "pending").apply { mkdirs() }
     val sentDir = File(baseDir, "sent").apply { mkdirs() }
 
-    /** Archivo nuevo en recording/; [extension] «ogg» (Opus, Android 10+) o «m4a» (AAC). */
-    fun newRecordingFile(id: String, extension: String = "m4a"): File = File(recordingDir, "$id.$extension")
+    /** Archivo nuevo en recording/; [extension] «ogg» (Opus, Android 10+) o «aac». */
+    fun newRecordingFile(id: String, extension: String): File = File(recordingDir, "$id.$extension")
 
     /** Pasa el audio de recording/ a pending/ junto a sus datos. Devuelve el audio ya movido. */
     fun finalize(meta: RecordingMeta, audio: File): File {
@@ -52,14 +52,24 @@ class RecordingStore(baseDir: File) {
     fun listPending(): List<RecordingMeta> = list(pendingDir)
     fun listSent(): List<RecordingMeta> = list(sentDir)
 
+    /** Cambia el audio pendiente por [converted] (el mismo sonido en otro formato). Devuelve el nuevo archivo. */
+    fun replacePendingAudio(id: String, converted: File, extension: String): File {
+        val old = pendingAudio(id)
+        val target = File(pendingDir, "$id.$extension")
+        check(converted.renameTo(target)) { "No se pudo guardar $target" }
+        if (old != target) old.delete()
+        return target
+    }
+
     fun markSent(id: String, now: Long = System.currentTimeMillis()) {
         val meta = pending(id) ?: return
+        writeMeta(sentDir, meta.copy(sentAt = now)) // antes que el audio: sin datos no se borraría a los 15 días
         val audio = audioFile(pendingDir, id)
         if (audio.exists() && !audio.renameTo(File(sentDir, audio.name))) {
             audio.copyTo(File(sentDir, audio.name), overwrite = true)
             audio.delete()
         }
-        writeMeta(sentDir, meta.copy(sentAt = now))
+        AUDIO_EXTENSIONS.forEach { File(pendingDir, "$id.$it").delete() } // restos de un cambio de formato a medias
         metaFile(pendingDir, id).delete()
     }
 
@@ -147,7 +157,7 @@ class RecordingStore(baseDir: File) {
 
     companion object {
         const val SENT_RETENTION_DAYS = 15
-        private val AUDIO_EXTENSIONS = listOf("ogg", "m4a")
+        private val AUDIO_EXTENSIONS = listOf("ogg", "m4a", "aac")
         private const val DAY_MS = 24L * 60 * 60 * 1000
     }
 }

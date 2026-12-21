@@ -14,8 +14,9 @@ Al parar, el audio llega solo al **Telegram de la familia**. Sin servidor, sin c
 - 🔊 **Mejora las voces**: sube la voz de quien habla lejos, quita golpes y zumbidos y no deja que sature la voz cercana.
 - 📨 **Envío automático a Telegram** (a ti o a un grupo familiar) en cuanto hay señal, por datos o Wi‑Fi. Si no hay cobertura, lo reintenta solo, incluso tras reiniciar el móvil.
 - 🎤 **Llega como nota de voz**: se oye a 1,5× o 2× y, con Telegram Premium, se transcribe con el botón **→A** (Android 10 o superior).
-- 📞 **No pierde nada**: si entra una llamada, guarda y envía lo grabado y sigue en una parte nueva al colgar. Las consultas muy largas se parten solas.
-- 🛟 **Cortes de seguridad**: para sola a las 3 horas o con la batería al 5 %, y lo avisa en el mensaje.
+- 📞 **No pierde nada**: si entra una llamada, guarda y envía lo grabado y sigue en una parte nueva al colgar. Las consultas de más de unos 40–55 minutos llegan en varias partes. Si el móvil se apaga a mitad, se envía lo grabado hasta ese momento.
+- 🛟 **Cortes de seguridad**: para sola a las 3 horas, con la batería al 5 % o si no queda espacio, y lo avisa en el mensaje.
+- ⚠️ **Avisa si algo no llega**: si Telegram rechaza los envíos o llevan más de un día esperando, sale en la pantalla principal «Avisa a la familia».
 - ⏱️ **Ignora toques por error**: las grabaciones de menos de 10 segundos no se envían.
 - 🔒 **Ajustes escondidos**: solo se abren manteniendo pulsado 4 segundos un texto discreto, para que nadie los cambie sin querer.
 - 🧹 **No llena el móvil**: lo enviado se borra solo a los 15 días.
@@ -61,7 +62,7 @@ Mensaje que llega a Telegram:
 4. 🎙️ Toca el botón verde una vez y acepta **Micrófono** (y **Notificaciones** en Android 13 o superior). Vuelve a tocar para parar.
 5. 🔒 **Mantén pulsado 4 segundos** el texto gris de arriba («Configuración familiar»):
    - ✍️ Escribe el **nombre** (`Mamá`, `Papá`…) y pega el **token** en «Bot Token» (se ve con puntos; 👁 para comprobarlo).
-   - 🔎 Pulsa **Buscar chat o grupo** y elige a dónde se envían (👤 tú o 👥 el grupo).
+   - 🔎 Pulsa **Buscar chat o grupo** y elige a dónde se envían (👤 tú o 👥 el grupo). Elige solo un chat que conozcas: cualquiera que encuentre el bot puede escribirle.
    - ✅ Pulsa **Probar envío ahora**: te llegará un mensaje con el modelo del móvil, su versión de Android y si habrá transcripción.
    - 🔋 Pulsa **Desactivar ahorro de batería**. En **Xiaomi, Redmi, POCO, Huawei y Honor** haz además los pasos de la tabla de abajo: sin ellos la grabación puede cortarse.
 6. 🧩 En el escritorio, mantén pulsado un hueco → **Widgets** → **Grabar médico**, y ponlo bien grande en un sitio despejado.

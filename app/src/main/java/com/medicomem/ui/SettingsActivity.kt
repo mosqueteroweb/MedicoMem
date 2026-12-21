@@ -146,6 +146,12 @@ class SettingsActivity : AppCompatActivity() {
                 result = uploader.sendMessage(config.botToken, config.chatId, text)
             }
             runOnUiThread {
+                if (result is SendResult.Ok && config.lastRejection.isNotEmpty()) {
+                    // Arreglado: lo que estaba atascado sale ya, sin esperar al siguiente reintento.
+                    config.lastRejection = ""
+                    UploadScheduler.enqueueAllPending(this, ExistingWorkPolicy.REPLACE)
+                    refreshList()
+                }
                 chat.setText(config.chatId)
                 testResult.text = when (result) {
                     SendResult.Ok -> getString(R.string.test_ok)
@@ -163,12 +169,13 @@ class SettingsActivity : AppCompatActivity() {
         thread {
             val chats = TelegramUploader().findChats(config.botToken)
             runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                // Siempre se pregunta, aunque solo haya uno: cualquiera puede escribir al bot con el nombre que quiera.
                 when {
                     chats.isEmpty() -> testResult.text = getString(R.string.chat_not_found)
-                    chats.size == 1 -> useChat(chats.first())
                     else -> AlertDialog.Builder(this)
                         .setTitle(R.string.choose_chat)
-                        .setItems(chats.map { (if (it.isGroup) "👥 " else "👤 ") + it.name }.toTypedArray()) { _, i ->
+                        .setItems(chats.map { chatLabel(it) }.toTypedArray()) { _, i ->
                             useChat(chats[i])
                         }
                         .setNegativeButton(android.R.string.cancel) { _, _ -> testResult.text = "" }
@@ -177,6 +184,9 @@ class SettingsActivity : AppCompatActivity() {
             }
         }
     }
+
+    private fun chatLabel(c: BotChat): String =
+        (if (c.isGroup) "👥 " else "👤 ") + c.name + "\n" + if (c.username.isEmpty()) c.id else "@${c.username} · ${c.id}"
 
     private fun useChat(c: BotChat) {
         chat.setText(c.id)
@@ -206,6 +216,11 @@ class SettingsActivity : AppCompatActivity() {
 
     private fun refreshList() {
         list.removeAllViews()
+        if (config.lastRejection.isNotEmpty()) {
+            list.addView(label(getString(R.string.rejected_reason, config.lastRejection)).apply {
+                setTextColor(ContextCompat.getColor(this@SettingsActivity, R.color.red))
+            })
+        }
         val pending = store.listPending()
         val sent = store.listSent()
         if (pending.isEmpty() && sent.isEmpty()) {

@@ -43,34 +43,41 @@ class TelegramUploaderTest {
     }
 
     @Test fun recordingGoesAsVoiceNote() {
+        server.enqueue(MockResponse().setBody("""{"ok":true,"result":true}""")) // sendChatAction
         server.enqueue(MockResponse().setBody("""{"ok":true,"result":{}}"""))
         assertEquals(SendResult.Ok, uploader.sendRecording("t", "1", meta, audio()))
+        assertEquals("/bott/sendChatAction", server.takeRequest().path)
         val req = server.takeRequest()
         assertEquals("/bott/sendVoice", req.path)
         assertTrue(req.body.readUtf8().contains("name=\"voice\"; filename=\"a.m4a\""))
-        assertEquals(1, server.requestCount)
+        assertEquals(2, server.requestCount)
     }
 
     @Test fun oggGoesWithOggType() {
+        server.enqueue(MockResponse().setBody("""{"ok":true,"result":true}""")) // sendChatAction
         server.enqueue(MockResponse().setBody("""{"ok":true,"result":{}}"""))
         val ogg = tmp.newFile("v.ogg").apply { writeBytes(ByteArray(1000)) }
         uploader.sendRecording("t", "1", meta, ogg)
+        server.takeRequest()
         assertTrue(server.takeRequest().body.readUtf8().contains("filename=\"v.ogg\"\r\nContent-Type: audio/ogg"))
     }
 
     @Test fun rejectedVoiceFallsBackToAudioFile() {
+        server.enqueue(MockResponse().setBody("""{"ok":true,"result":true}""")) // sendChatAction
         server.enqueue(MockResponse().setResponseCode(400)
             .setBody("""{"ok":false,"description":"Bad Request: VOICE_MESSAGES_FORBIDDEN"}"""))
         server.enqueue(MockResponse().setBody("""{"ok":true,"result":{}}"""))
         assertEquals(SendResult.Ok, uploader.sendRecording("t", "1", meta, audio()))
+        server.takeRequest()
         assertEquals("/bott/sendVoice", server.takeRequest().path)
         assertEquals("/bott/sendAudio", server.takeRequest().path)
     }
 
     @Test fun networkErrorOnVoiceDoesNotFallBack() {
+        server.enqueue(MockResponse().setBody("""{"ok":true,"result":true}""")) // sendChatAction
         server.enqueue(MockResponse().setResponseCode(503))
         assertTrue(uploader.sendRecording("t", "1", meta, audio()) is SendResult.Retry)
-        assertEquals(1, server.requestCount)
+        assertEquals(2, server.requestCount)
     }
 
     @Test fun serverErrorIsRetried() {
@@ -119,5 +126,33 @@ class TelegramUploaderTest {
             """{"ok":false,"error_code":400,"description":"Bad Request: group chat was upgraded to a supergroup chat","parameters":{"migrate_to_chat_id":-1001234567890}}"""))
         assertEquals(SendResult.Migrated("-1001234567890"), uploader.sendRecording("t", "-555", meta, audio()))
         assertEquals(1, server.requestCount) // no se cae a sendAudio
+    }
+
+    @Test fun badTokenDoesNotUploadTheAudio() {
+        server.enqueue(MockResponse().setResponseCode(401).setBody("""{"ok":false,"description":"Unauthorized"}"""))
+        assertEquals(SendResult.Rejected("Unauthorized"), uploader.sendRecording("t", "1", meta, audio()))
+        assertEquals(1, server.requestCount)
+        assertTrue(server.takeRequest().bodySize < 1_000)
+    }
+
+    @Test fun rawAacGoesAsDocument() {
+        repeat(2) { server.enqueue(MockResponse().setBody("""{"ok":true}""")) }
+        val aac = tmp.newFile("v.aac").apply { writeBytes(ByteArray(1000)) }
+        assertEquals(SendResult.Ok, uploader.sendRecording("t", "1", meta, aac))
+        server.takeRequest()
+        assertEquals("/bott/sendDocument", server.takeRequest().path)
+    }
+
+    /** Si Android corta la tarea, el envío tiene que cortarse: si no, el audio llegaría dos veces. */
+    @Test(timeout = 20_000) fun interruptionStopsTheUpload() {
+        server.enqueue(MockResponse().setBody("""{"ok":true}"""))
+        server.enqueue(MockResponse().setBody("""{"ok":true}""").throttleBody(64 * 1024, 1, java.util.concurrent.TimeUnit.SECONDS))
+        val big = tmp.newFile("g.ogg").apply { writeBytes(ByteArray(20_000_000)) }
+        var result: SendResult? = null
+        val t = Thread { result = uploader.sendRecording("t", "1", meta, big) }.apply { start() }
+        Thread.sleep(1_500)
+        t.interrupt()
+        t.join(5_000)
+        assertTrue("$result", result is SendResult.Retry)
     }
 }

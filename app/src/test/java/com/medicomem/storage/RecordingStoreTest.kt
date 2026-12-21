@@ -1,5 +1,6 @@
 package com.medicomem.storage
 
+import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -16,7 +17,7 @@ class RecordingStoreTest {
         RecordingMeta(id = id, startedAt = startedAt, durationSec = 90, battery = 55, phoneName = "Mamá")
 
     private fun recorded(store: RecordingStore, id: String) =
-        store.newRecordingFile(id).apply { writeBytes(ByteArray(4096) { 1 }) }
+        store.newRecordingFile(id, "m4a").apply { writeBytes(ByteArray(4096) { 1 }) }
 
     @Test fun finalizeMovesAudioAndMetaToPending() {
         val store = RecordingStore(tmp.root)
@@ -92,5 +93,24 @@ class RecordingStoreTest {
         store.finalize(meta("d-p1"), recorded(store, "d-p1"))
         store.pendingAudio("d-p1").delete()
         assertTrue(store.listPending().isEmpty())
+    }
+
+    @Test fun convertedAudioReplacesTheOriginal() {
+        val store = RecordingStore(tmp.root)
+        val audio = store.newRecordingFile("a-p1", "aac").apply { writeBytes(ByteArray(4096) { 3 }) }
+        store.finalize(meta("a-p1"), audio)
+        assertEquals("aac", store.pendingAudio("a-p1").extension)
+        val converted = File(store.pendingDir, "a-p1.m4a.tmp").apply { writeBytes(ByteArray(10)) }
+        assertEquals("m4a", store.replacePendingAudio("a-p1", converted, "m4a").extension)
+        assertEquals(setOf("a-p1.m4a", "a-p1.properties"), store.pendingDir.list()!!.toSet())
+    }
+
+    @Test fun markSentLeavesNothingBehindAfterHalfConversion() {
+        val store = RecordingStore(tmp.root)
+        store.finalize(meta("b-p1"), store.newRecordingFile("b-p1", "aac").apply { writeBytes(ByteArray(10)) })
+        File(store.pendingDir, "b-p1.m4a").writeBytes(ByteArray(10)) // el móvil se apagó antes de borrar el .aac
+        store.markSent("b-p1")
+        assertEquals(0, store.pendingDir.list()!!.size)
+        assertEquals("m4a", store.sentAudio("b-p1").extension)
     }
 }

@@ -6,21 +6,28 @@ import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import com.medicomem.config.AppConfig
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 
 class UploadWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
 
-    override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
-        val id = inputData.getString(KEY_ID) ?: return@withContext Result.failure()
+    /**
+     * Todo va en un bloque interrumpible: si Android corta la tarea (a los 10 minutos), el envío se corta
+     * de verdad. Si siguiera por su cuenta mientras empieza el reintento, el audio llegaría dos veces.
+     */
+    override suspend fun doWork(): Result = runInterruptible(Dispatchers.IO) { send() }
+
+    private fun send(): Result {
+        val id = inputData.getString(KEY_ID) ?: return Result.failure()
         val store = UploadScheduler.store(applicationContext)
-        val meta = store.pending(id) ?: return@withContext Result.success() // ya enviado o borrado
-        val audio = store.pendingAudio(id)
-        if (!audio.isFile) return@withContext Result.success()
+        val meta = store.pending(id) ?: return Result.success() // ya enviado o borrado
+        if (!store.pendingAudio(id).isFile) return Result.success()
 
         val config = AppConfig(applicationContext)
         // Sin configurar todavía: se queda guardado y se reintenta más tarde.
-        if (!config.isTelegramConfigured) return@withContext Result.retry()
+        if (!config.isTelegramConfigured) return Result.retry()
 
+        val audio = AacPackager.ready(store, id)
         val uploader = TelegramUploader()
         var result = uploader.sendRecording(config.botToken, config.chatId, meta, audio)
         if (result is SendResult.Migrated) {
@@ -29,9 +36,10 @@ class UploadWorker(context: Context, params: WorkerParameters) : CoroutineWorker
             config.chatId = result.newChatId
             result = uploader.sendRecording(config.botToken, config.chatId, meta, audio)
         }
-        when (result) {
+        return when (result) {
             SendResult.Ok -> {
                 store.markSent(id)
+                config.lastRejection = ""
                 Result.success()
             }
             is SendResult.Retry -> {
@@ -39,8 +47,9 @@ class UploadWorker(context: Context, params: WorkerParameters) : CoroutineWorker
                 Result.retry()
             }
             is SendResult.Rejected -> {
-                // Token o chat mal puestos: se conserva el audio y se reintenta con espera creciente.
+                // Token o chat mal puestos: se conserva el audio, se avisa en la pantalla y se reintenta.
                 Log.w(TAG, "Telegram rechaza $id: ${result.reason}")
+                config.lastRejection = result.reason
                 Result.retry()
             }
             is SendResult.Migrated -> Result.retry()

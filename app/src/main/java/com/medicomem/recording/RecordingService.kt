@@ -57,6 +57,7 @@ class RecordingService : Service() {
     private var sessionId = ""
     private var part = 0
     private var paused = false
+    private var quickFailures = 0
     private var sessionStartElapsed = 0L
     private var battery = -1
     private var charging = false
@@ -101,7 +102,15 @@ class RecordingService : Service() {
         sessionStartElapsed = SystemClock.elapsedRealtime()
         part = 0
         paused = false
+        quickFailures = 0
 
+        if (filesDir.usableSpace < MIN_FREE_START) {
+            Log.e(TAG, "Sin espacio para grabar")
+            releaseAll()
+            RecordingState.stopped("", failed = true, noSpace = true)
+            RecordWidgetProvider.updateAll(this)
+            return
+        }
         acquireWakeLock()
         registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))?.let(::readBattery)
         requestFocus()
@@ -142,6 +151,7 @@ class RecordingService : Service() {
             when {
                 elapsedMin >= config.maxDurationMinutes -> { stopSession("límite de ${config.maxDurationMinutes / 60} h"); return }
                 battery in 0..LOW_BATTERY_STOP && !charging -> { stopSession("batería al $battery %"); return }
+                filesDir.usableSpace < MIN_FREE_STOP -> { stopSession("no queda espacio en el móvil"); return }
                 paused && !inCall() && requestFocus() -> resumeAfterInterruption()
             }
             handler.postDelayed(this, TICK_MS)
@@ -154,10 +164,10 @@ class RecordingService : Service() {
         part++
         val id = "$sessionId-p$part"
         val ogg = store.newRecordingFile(id, "ogg")
-        val m4a = store.newRecordingFile(id, "m4a")
+        val aac = store.newRecordingFile(id, "aac")
         val onLimit: (Boolean) -> Unit = { error ->
             if (error) Log.e(TAG, "Fallo del micrófono: se abre otra parte")
-            handler.post { rotateSegment() }
+            handler.post { rotateSegment(error) }
         }
         val source = config.audioSource
         val mic = MediaRecorder.AudioSource.MIC
@@ -169,13 +179,13 @@ class RecordingService : Service() {
                 if (Build.VERSION.SDK_INT >= 29) {
                     add(ogg to { ProcessedSegmentRecorder(source, 48_000, 48_000, ogg, max, onLimit, opus = true) })
                 }
-                add(m4a to { ProcessedSegmentRecorder(source, 32_000, 64_000, m4a, max, onLimit) })
-                add(m4a to { ProcessedSegmentRecorder(source, 44_100, 64_000, m4a, max, onLimit) })
-                add(m4a to { ProcessedSegmentRecorder(mic, 16_000, 48_000, m4a, max, onLimit) })
+                add(aac to { ProcessedSegmentRecorder(source, 32_000, 64_000, aac, max, onLimit) })
+                add(aac to { ProcessedSegmentRecorder(source, 44_100, 64_000, aac, max, onLimit) })
+                add(aac to { ProcessedSegmentRecorder(mic, 16_000, 48_000, aac, max, onLimit) })
             }
-            add(m4a to { PlainSegmentRecorder(this@RecordingService, source, 32_000, 64_000, m4a, max, onLimit) })
-            add(m4a to { PlainSegmentRecorder(this@RecordingService, source, 44_100, 64_000, m4a, max, onLimit) })
-            add(m4a to { PlainSegmentRecorder(this@RecordingService, mic, 16_000, 32_000, m4a, max, onLimit) })
+            add(aac to { PlainSegmentRecorder(this@RecordingService, source, 32_000, 64_000, aac, max, onLimit) })
+            add(aac to { PlainSegmentRecorder(this@RecordingService, source, 44_100, 64_000, aac, max, onLimit) })
+            add(aac to { PlainSegmentRecorder(this@RecordingService, mic, 16_000, 32_000, aac, max, onLimit) })
         }
         for ((file, make) in attempts) {
             val rec = make()
@@ -228,8 +238,12 @@ class RecordingService : Service() {
         return false
     }
 
-    private fun rotateSegment() {
+    private fun rotateSegment(error: Boolean) {
         if (!RecordingState.isRecording || recorder == null) return
+        // Un fallo suelto se salva con otra parte; varios seguidos, no: mejor parar y avisar.
+        val quick = SystemClock.elapsedRealtime() - segmentStartElapsed < QUICK_FAILURE_MS
+        quickFailures = if (error && quick) quickFailures + 1 else 0
+        if (quickFailures >= MAX_QUICK_FAILURES) { stopSession("fallo del micrófono"); return }
         finishSegment("", continues = true)
         if (!startSegment()) stopSession("fallo del micrófono")
     }
@@ -239,11 +253,17 @@ class RecordingService : Service() {
         Log.i(TAG, "Interrupción (llamada u otro audio): se guarda la parte $part")
         finishSegment("", continues = true)
         paused = true
+        pauseChanged()
     }
 
     private fun resumeAfterInterruption() {
         paused = false
-        if (!startSegment()) stopSession("fallo del micrófono tras una llamada")
+        if (!startSegment()) stopSession("fallo del micrófono tras una llamada") else pauseChanged()
+    }
+
+    private fun pauseChanged() {
+        RecordingState.paused(paused, SystemClock.elapsedRealtime())
+        ensureForeground() // actualiza el texto de la notificación
     }
 
     // ---------- Foco de audio (llamadas) ----------
@@ -324,7 +344,7 @@ class RecordingService : Service() {
         )
         val notification: Notification = NotificationCompat.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_mic)
-            .setContentTitle(getString(R.string.notif_title))
+            .setContentTitle(getString(if (paused) R.string.notif_title_paused else R.string.notif_title))
             .setContentText(getString(R.string.notif_text))
             .setContentIntent(open)
             .addAction(R.drawable.ic_stop, getString(R.string.notif_stop), stop)
@@ -353,8 +373,15 @@ class RecordingService : Service() {
         private const val MIN_USEFUL_BYTES = 2_048L
         /** Las grabaciones sueltas más cortas suelen ser toques por error y no se envían. */
         const val MIN_SECONDS = 10L
-        /** 42 MB: deja margen bajo el límite de 50 MB de los bots de Telegram (~1 h 30 min a 64 kbps). */
-        const val MAX_SEGMENT_BYTES = 42L * 1024 * 1024
+        /**
+         * 20 MB (~55 min en Opus, ~40 min en AAC): Android corta cada intento de envío a los 10 minutos
+         * y así una parte entera cabe aunque la cobertura sea mala. El límite de los bots es de 50 MB.
+         */
+        const val MAX_SEGMENT_BYTES = 20L * 1024 * 1024
+        private const val MIN_FREE_START = 60L * 1024 * 1024
+        private const val MIN_FREE_STOP = 25L * 1024 * 1024
+        private const val QUICK_FAILURE_MS = 5_000L
+        private const val MAX_QUICK_FAILURES = 3
 
         /** Grabador activo, para el medidor de nivel de la pantalla. */
         @Volatile private var active: SegmentRecorder? = null
@@ -396,6 +423,7 @@ class RecordingService : Service() {
             for (file in store.orphanRecordings()) {
                 if (file.length() == 0L) { file.delete(); continue }
                 val id = file.nameWithoutExtension
+                val part = id.substringAfterLast("-p", "1").toIntOrNull() ?: 1
                 val startedAt = runCatching {
                     SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).parse(id.substringBeforeLast("-p"))!!.time
                 }.getOrDefault(file.lastModified())
@@ -406,8 +434,9 @@ class RecordingService : Service() {
                     durationSec = file.length() * 8 / if (file.extension == "ogg") 48_000 else 64_000,
                     battery = -1,
                     phoneName = name,
-                    autoCut = "el móvil se apagó grabando; el audio puede estar dañado",
-                    part = id.substringAfterLast("-p", "1").toIntOrNull() ?: 1,
+                    autoCut = "el móvil se apagó o cerró la app; falta el final",
+                    part = part,
+                    multipart = part > 1,
                 )
                 store.finalize(meta, file)
                 UploadScheduler.enqueue(context, id)

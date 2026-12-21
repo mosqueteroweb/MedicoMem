@@ -23,11 +23,13 @@ import com.medicomem.config.AppConfig
 import com.medicomem.recording.Feedback
 import com.medicomem.recording.RecordingService
 import com.medicomem.recording.RecordingState
+import com.medicomem.upload.PendingWarning
+import com.medicomem.upload.UploadScheduler
 
 /** Pantalla única: un botón gigante que empieza y para. */
 class MainActivity : AppCompatActivity() {
 
-    private enum class Screen { IDLE, STARTING, RECORDING, SAVED, FAILED, TOO_SHORT, NO_PERMISSION }
+    private enum class Screen { IDLE, STARTING, RECORDING, SAVED, FAILED, NO_SPACE, TOO_SHORT, NO_PERMISSION }
 
     private lateinit var root: View
     private lateinit var familyHint: TextView
@@ -46,9 +48,11 @@ class MainActivity : AppCompatActivity() {
 
     private val stateListener: (RecordingState.Event) -> Unit = { event ->
         when (event) {
-            RecordingState.Event.Started -> show(Screen.RECORDING)
+            RecordingState.Event.Started, RecordingState.Event.PauseChanged ->
+                if (RecordingState.isRecording) show(Screen.RECORDING)
             is RecordingState.Event.Stopped -> show(
                 when {
+                    event.noSpace -> Screen.NO_SPACE
                     event.failed -> Screen.FAILED
                     event.tooShort -> Screen.TOO_SHORT
                     else -> Screen.SAVED
@@ -60,7 +64,7 @@ class MainActivity : AppCompatActivity() {
     private val tick = object : Runnable {
         override fun run() {
             if (screen == Screen.RECORDING) {
-                timer.text = formatElapsed(SystemClock.elapsedRealtime() - RecordingState.startedElapsed)
+                timer.text = formatElapsed(RecordingState.recordedMs(SystemClock.elapsedRealtime()))
                 // Medidor: sube al instante y baja suave, para que se lea como «está oyendo».
                 val level = RecordingService.currentLevel()
                 shownLevel = if (level > shownLevel) level else shownLevel * 0.85f + level * 0.15f
@@ -107,9 +111,31 @@ class MainActivity : AppCompatActivity() {
         when {
             RecordingState.isRecording -> show(Screen.RECORDING)
             screen == Screen.NO_PERMISSION && granted(Manifest.permission.RECORD_AUDIO) -> show(Screen.IDLE)
-            screen == Screen.RECORDING || screen == Screen.IDLE -> show(Screen.IDLE)
+            // STARTING: el micrófono falló con la pantalla apagada y no llegó el aviso.
+            screen == Screen.RECORDING || screen == Screen.IDLE || screen == Screen.STARTING -> show(Screen.IDLE)
         }
-        footer.visibility = if (AppConfig(this).isTelegramConfigured) View.GONE else View.VISIBLE
+    }
+
+    /** Aviso de abajo: envío sin configurar o grabaciones que no llegan a la familia. */
+    private fun updateFooter(quiet: Boolean) {
+        val config = AppConfig(this)
+        val stuck = if (!config.isTelegramConfigured) 0 else PendingWarning.stuck(
+            UploadScheduler.store(this).listPending(), config.lastRejection.isNotEmpty(), System.currentTimeMillis(),
+        )
+        when {
+            !config.isTelegramConfigured -> {
+                footer.visibility = View.VISIBLE
+                footer.text = getString(R.string.not_configured)
+                footer.textSize = 13f
+            }
+            stuck > 0 && !quiet -> {
+                footer.visibility = View.VISIBLE
+                footer.text = resources.getQuantityString(R.plurals.stuck_warning, stuck, stuck)
+                footer.textSize = 20f
+                footer.setTextColor(ContextCompat.getColor(this, R.color.red))
+            }
+            else -> footer.visibility = View.GONE
+        }
     }
 
     override fun onStop() {
@@ -198,20 +224,22 @@ class MainActivity : AppCompatActivity() {
                 window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             }
             Screen.RECORDING -> {
-                root.setBackgroundColor(c(R.color.red))
+                val paused = RecordingState.isPaused
+                val color = c(if (paused) R.color.paused else R.color.red)
+                root.setBackgroundColor(color)
                 familyHint.visibility = View.INVISIBLE
                 status.visibility = View.VISIBLE
-                status.text = getString(R.string.recording)
+                status.text = getString(if (paused) R.string.paused else R.string.recording)
                 timer.visibility = View.VISIBLE
-                doctorHint.visibility = View.VISIBLE
-                levelTrack.visibility = View.VISIBLE
+                doctorHint.visibility = if (paused) View.GONE else View.VISIBLE
+                levelTrack.visibility = if (paused) View.GONE else View.VISIBLE
                 familyHint.visibility = View.GONE
                 turn(upsideDown = true)
                 button.text = getString(R.string.stop)
-                styleButton(Color.WHITE, c(R.color.red), 0)
+                styleButton(Color.WHITE, color, 0)
                 handler.post(tick)
             }
-            Screen.SAVED, Screen.FAILED, Screen.TOO_SHORT -> {
+            Screen.SAVED, Screen.FAILED, Screen.NO_SPACE, Screen.TOO_SHORT -> {
                 root.setBackgroundColor(c(if (target == Screen.SAVED) R.color.green else R.color.idle_bg))
                 familyHint.visibility = View.INVISIBLE
                 status.visibility = View.GONE
@@ -226,10 +254,10 @@ class MainActivity : AppCompatActivity() {
                     button.text = getString(R.string.too_short)
                     styleButton(c(R.color.grey), Color.WHITE, 0)
                 } else {
-                    button.text = getString(R.string.failed)
+                    button.text = getString(if (target == Screen.NO_SPACE) R.string.no_space else R.string.failed)
                     styleButton(c(R.color.dark_text), Color.WHITE, 0)
                 }
-                handler.postDelayed(backToIdle, SAVED_SCREEN_MS)
+                handler.postDelayed(backToIdle, if (target == Screen.NO_SPACE) NO_SPACE_SCREEN_MS else SAVED_SCREEN_MS)
             }
         }
         button.contentDescription = button.text
@@ -245,6 +273,7 @@ class MainActivity : AppCompatActivity() {
             isAppearanceLightNavigationBars = light
         }
         footer.setTextColor(if (light) c(R.color.hint) else Color.WHITE)
+        updateFooter(quiet = target != Screen.IDLE)
     }
 
     private fun overLockScreen(on: Boolean) {
@@ -305,6 +334,7 @@ class MainActivity : AppCompatActivity() {
         private const val REQ_PERMS = 1
         private const val DOUBLE_TAP_GUARD_MS = 1_500L
         private const val SAVED_SCREEN_MS = 3_000L
+        private const val NO_SPACE_SCREEN_MS = 10_000L
         private const val HIDDEN_PRESS_MS = 4_000L
         private const val TURN_MS = 600L
 

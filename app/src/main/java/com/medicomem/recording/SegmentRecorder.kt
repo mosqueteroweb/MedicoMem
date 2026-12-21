@@ -11,10 +11,12 @@ import android.media.MediaMuxer
 import android.media.MediaRecorder
 import android.os.Build
 import android.util.Log
+import com.medicomem.storage.AdtsFile
 import java.io.File
+import java.io.FileOutputStream
 import kotlin.math.log10
 
-/** Graba un archivo .m4a (una parte de la consulta). */
+/** Graba un archivo de audio (una parte de la consulta). */
 interface SegmentRecorder {
     /** Empieza a grabar. false si el móvil no admite esta configuración. */
     fun start(): Boolean
@@ -25,7 +27,8 @@ interface SegmentRecorder {
 }
 
 /**
- * Motor con tratamiento de voz: AudioRecord (PCM) → [VoiceProcessor] → AAC (MediaCodec) → MP4 (MediaMuxer).
+ * Motor con tratamiento de voz: AudioRecord (PCM) → [VoiceProcessor] → MediaCodec → archivo.
+ * Los dos formatos (OGG y AAC con cabeceras ADTS) se pueden oír aunque el móvil se apague a mitad.
  * Todo ocurre en un hilo propio con bloques de 20 ms; ligero incluso en móviles modestos.
  */
 class ProcessedSegmentRecorder(
@@ -36,13 +39,14 @@ class ProcessedSegmentRecorder(
     private val maxBytes: Long,
     /** Se llama (desde el hilo de grabación) al llegar al tamaño máximo o si el micrófono falla. */
     private val onLimitOrError: (error: Boolean) -> Unit,
-    /** true: Opus en OGG (formato de las notas de voz de Telegram; Android 10+). false: AAC en MP4. */
+    /** true: Opus en OGG (formato de las notas de voz de Telegram; Android 10+). false: AAC (ADTS). */
     private val opus: Boolean = false,
 ) : SegmentRecorder {
 
     private var record: AudioRecord? = null
     private var codec: MediaCodec? = null
-    private var muxer: MediaMuxer? = null
+    private var muxer: MediaMuxer? = null // solo Opus
+    private var adts: FileOutputStream? = null // solo AAC
     private var thread: Thread? = null
     @Volatile private var running = false
     private val processor = VoiceProcessor(sampleRate)
@@ -70,9 +74,12 @@ class ProcessedSegmentRecorder(
             codec = enc
             enc.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             enc.start()
-            @SuppressLint("InlinedApi")
-            val container = if (opus) MediaMuxer.OutputFormat.MUXER_OUTPUT_OGG else MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4
-            muxer = MediaMuxer(file.absolutePath, container)
+            if (opus) {
+                @SuppressLint("InlinedApi")
+                muxer = MediaMuxer(file.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_OGG)
+            } else {
+                adts = FileOutputStream(file)
+            }
 
             rec.startRecording()
             if (rec.recordingState != AudioRecord.RECORDSTATE_RECORDING) { releaseAll(); return false }
@@ -97,7 +104,10 @@ class ProcessedSegmentRecorder(
     private fun loop() {
         val rec = record ?: return
         val enc = codec ?: return
-        val mux = muxer ?: return
+        val mux = muxer
+        val aac = adts
+        val header = ByteArray(AdtsFile.HEADER_SIZE)
+        var chunk = ByteArray(4096)
         val block = ShortArray(sampleRate / 50) // 20 ms
         val bytes = java.nio.ByteBuffer.allocateDirect(block.size * 2).order(java.nio.ByteOrder.LITTLE_ENDIAN)
         val info = MediaCodec.BufferInfo()
@@ -107,21 +117,36 @@ class ProcessedSegmentRecorder(
         var limitSignalled = false
         var failed = false
 
+        fun write(out: java.nio.ByteBuffer) {
+            if (mux != null) {
+                if (track >= 0) mux.writeSampleData(track, out, info)
+            } else if (aac != null) {
+                if (chunk.size < info.size) chunk = ByteArray(info.size)
+                out.get(chunk, 0, info.size)
+                AdtsFile.writeHeader(header, info.size, sampleRate)
+                aac.write(header)
+                aac.write(chunk, 0, info.size)
+            }
+        }
+
         fun drain(endOfStream: Boolean) {
+            var waits = 0
             while (true) {
                 val idx = enc.dequeueOutputBuffer(info, if (endOfStream) 10_000 else 0)
                 when {
-                    idx == MediaCodec.INFO_TRY_AGAIN_LATER -> if (!endOfStream) return
+                    idx == MediaCodec.INFO_TRY_AGAIN_LATER -> if (!endOfStream || ++waits > MAX_EOS_WAITS) return
                     idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                        track = mux.addTrack(enc.outputFormat)
-                        mux.start()
+                        if (mux != null) {
+                            track = mux.addTrack(enc.outputFormat)
+                            mux.start()
+                        }
                     }
                     idx >= 0 -> {
                         val out = enc.getOutputBuffer(idx)
                         val config = info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
-                        if (out != null && info.size > 0 && !config && track >= 0) {
+                        if (out != null && info.size > 0 && !config) {
                             out.position(info.offset); out.limit(info.offset + info.size)
-                            mux.writeSampleData(track, out, info)
+                            write(out)
                             written += info.size
                         }
                         enc.releaseOutputBuffer(idx, false)
@@ -149,12 +174,12 @@ class ProcessedSegmentRecorder(
                     samplesIn += n
                 }
                 drain(false)
-                if (!limitSignalled && written + MP4_OVERHEAD >= maxBytes) {
+                if (!limitSignalled && written + OVERHEAD >= maxBytes) {
                     limitSignalled = true
                     onLimitOrError(false)
                 }
             }
-            // Cierre ordenado: fin de flujo, vaciar el codificador y escribir el índice del MP4.
+            // Cierre ordenado: fin de flujo, vaciar el codificador y cerrar el archivo.
             val inIdx = enc.dequeueInputBuffer(10_000)
             if (inIdx >= 0) {
                 enc.queueInputBuffer(inIdx, 0, 0, samplesIn * 1_000_000 / sampleRate, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
@@ -164,7 +189,7 @@ class ProcessedSegmentRecorder(
             Log.e(TAG, "Fallo grabando", e)
             failed = true
         } finally {
-            if (track >= 0) runCatching { mux.stop() }
+            if (track >= 0) runCatching { mux?.stop() }
             releaseAll()
         }
         if (failed && running) { running = false; onLimitOrError(true) }
@@ -176,13 +201,16 @@ class ProcessedSegmentRecorder(
         runCatching { codec?.stop() }
         runCatching { codec?.release() }
         runCatching { muxer?.release() }
-        record = null; codec = null; muxer = null
+        runCatching { adts?.close() }
+        record = null; codec = null; muxer = null; adts = null
     }
 
     companion object {
         private const val TAG = "ProcessedRecorder"
-        /** Margen para el índice que MediaMuxer escribe al cerrar. */
-        private const val MP4_OVERHEAD = 512L * 1024
+        /** Margen para lo que ocupa el formato además del sonido. */
+        private const val OVERHEAD = 512L * 1024
+        /** Esperas de 10 ms al codificador al cerrar: si no responde en 2 s, no se bloquea la app. */
+        private const val MAX_EOS_WAITS = 200
     }
 }
 
@@ -209,7 +237,7 @@ class PlainSegmentRecorder(
         val r = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(context) else MediaRecorder()
         return try {
             r.setAudioSource(source)
-            r.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+            r.setOutputFormat(MediaRecorder.OutputFormat.AAC_ADTS)
             r.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
             r.setAudioChannels(1)
             r.setAudioSamplingRate(sampleRate)

@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.4.0 — 2026-12-21
+Segunda revisión: que no se pierda ninguna consulta y que se note si algo va mal.
+
+- 🛟 **Android 7–9: si el móvil se apaga grabando, ya no se pierde la consulta.** Se graba en AAC con cabeceras ADTS (`.aac`), que vale hasta donde llegue, y se pasa a `.m4a` justo antes de enviar, sin recomprimir (`AacPackager`). Antes el `.m4a` sin cerrar era ilegible. En Android 10+ (Opus/OGG) ya se salvaba.
+- ⚠️ **Aviso en la pantalla principal** («Hay 2 grabaciones sin enviar. Avisa a la familia.») si Telegram rechaza los envíos o llevan más de un día esperando. El motivo sale en el menú familiar, y «Probar envío ahora» vuelve a enviar lo atascado.
+- 📉 Antes de subir el audio se comprueban el token y el chat (`sendChatAction`). Con un token malo se subía entero dos veces en cada intento.
+- 👯 Si Android corta un envío lento (a los 10 minutos), el envío se detiene de verdad; antes seguía por su cuenta y el audio podía llegar dos veces.
+- ✂️ Partes de 20 MB (~55 min en Opus, ~40 min en AAC) en lugar de 42 MB, para que quepan en esos 10 minutos con mala cobertura.
+- ⏸️ Durante una llamada la pantalla y la notificación dicen **EN PAUSA**, y el contador se detiene.
+- 🔎 «Buscar chat o grupo» pregunta siempre, aunque solo haya uno, y enseña el @usuario y el número: cualquiera puede escribir al bot con el nombre que quiera.
+- 💾 Si no queda espacio, no empieza a grabar y lo dice; si se acaba grabando, para y envía lo que hay.
+- 🎙️ Si el micrófono falla tres veces seguidas, para y lo avisa, en vez de abrir partes sin fin.
+
 ## 1.3.0 — 2026-11-21
 Auditoría de seguridad y de usabilidad.
 

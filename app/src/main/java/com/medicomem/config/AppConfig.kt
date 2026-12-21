@@ -49,6 +49,11 @@ class AppConfig(context: Context) {
     val maxDurationMinutes: Int
         get() = prefs.getInt(KEY_MAX_MIN, DEFAULT_MAX_MINUTES)
 
+    /** Motivo del último rechazo de Telegram; vacío si el último envío fue bien. */
+    var lastRejection: String
+        get() = prefs.getString(KEY_REJECTION, "")!!
+        set(value) = prefs.edit().putString(KEY_REJECTION, value).apply()
+
     val isTelegramConfigured: Boolean
         get() = botToken.isNotBlank() && chatId.isNotBlank()
 
@@ -62,6 +67,7 @@ class AppConfig(context: Context) {
         private const val KEY_FAR_MIC = "far_voice_mic" // versión 1.0.x
         private const val KEY_MIC = "mic_mode"
         private const val KEY_ENHANCE = "enhance_voice"
+        private const val KEY_REJECTION = "last_rejection"
         private const val KEY_MAX_MIN = "max_duration_minutes"
     }
 }

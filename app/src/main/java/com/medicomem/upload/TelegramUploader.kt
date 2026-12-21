@@ -23,8 +23,8 @@ sealed class SendResult {
     data class Migrated(val newChatId: String) : SendResult()
 }
 
-/** Un chat donde el bot puede escribir. */
-data class BotChat(val id: String, val name: String, val isGroup: Boolean)
+/** Un chat donde el bot puede escribir. [username] sin @; vacío si no tiene. */
+data class BotChat(val id: String, val name: String, val isGroup: Boolean, val username: String = "")
 
 /** Envía audios al bot de Telegram en streaming desde disco (nunca carga el archivo en memoria). */
 class TelegramUploader(
@@ -35,10 +35,34 @@ class TelegramUploader(
      * Envía la grabación como nota de voz (con Telegram Premium se transcribe con el botón «→A»
      * y se puede oír a 1,5× o 2×). Si Telegram la rechaza (p. ej. el destinatario no admite notas
      * de voz), la reenvía como archivo de audio para que nunca se quede sin llegar.
+     * Antes comprueba el token y el chat con una petición mínima, para no gastar datos en balde.
      */
     fun sendRecording(token: String, chatId: String, meta: RecordingMeta, audio: File): SendResult {
+        if (!audio.isFile) return SendResult.Rejected("El archivo no existe")
+        val check = checkChat(token, chatId)
+        if (check !is SendResult.Ok) return check
+        if (audio.extension == "aac") return sendDocument(token, chatId, meta, audio)
         val voice = sendVoice(token, chatId, meta, audio)
-        return if (voice is SendResult.Rejected && audio.isFile) sendAudio(token, chatId, meta, audio) else voice
+        return if (voice is SendResult.Rejected) sendAudio(token, chatId, meta, audio) else voice
+    }
+
+    /** ¿Puede el bot escribir en ese chat? («enviando nota de voz…» en Telegram; no deja mensaje). */
+    fun checkChat(token: String, chatId: String): SendResult {
+        val body = MultipartBody.Builder().setType(MultipartBody.FORM)
+            .addFormDataPart("chat_id", chatId)
+            .addFormDataPart("action", "upload_voice")
+            .build()
+        return post(token, "sendChatAction", body)
+    }
+
+    /** Último recurso: como archivo adjunto, que Telegram admite en cualquier formato. */
+    private fun sendDocument(token: String, chatId: String, meta: RecordingMeta, audio: File): SendResult {
+        val body = MultipartBody.Builder().setType(MultipartBody.FORM)
+            .addFormDataPart("chat_id", chatId)
+            .addFormDataPart("caption", Captions.caption(meta))
+            .addFormDataPart("document", audio.name, audio.asRequestBody(AAC_TYPE))
+            .build()
+        return post(token, "sendDocument", body)
     }
 
     fun sendVoice(token: String, chatId: String, meta: RecordingMeta, audio: File): SendResult {
@@ -89,7 +113,8 @@ class TelegramUploader(
             val name = jsonString(text, "title") ?: listOfNotNull(jsonString(text, "first_name"), jsonString(text, "last_name"))
                 .joinToString(" ").ifBlank { id }
             val type = jsonString(text, "type").orEmpty()
-            BotChat(jsonNumber(text, "id") ?: id, name, type == "group" || type == "supergroup")
+            BotChat(jsonNumber(text, "id") ?: id, name, type == "group" || type == "supergroup",
+                jsonString(text, "username").orEmpty())
         }.distinctBy { it.id }.sortedByDescending { it.isGroup }
     }
 
@@ -130,6 +155,7 @@ class TelegramUploader(
 
     companion object {
         private val MP4_TYPE = "audio/mp4".toMediaType()
+        private val AAC_TYPE = "audio/aac".toMediaType()
         private val OGG_TYPE = "audio/ogg".toMediaType()
         private fun typeOf(f: File) = if (f.extension == "ogg") OGG_TYPE else MP4_TYPE
         private val OK_TRUE = Regex("\"ok\"\\s*:\\s*true")
